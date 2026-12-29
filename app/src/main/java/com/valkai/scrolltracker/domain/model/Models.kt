@@ -177,6 +177,7 @@ data class ViewIdConfig(
             "camera_container",
             "quick_capture_root_container",
             "comment_composer_edittext",
+            "layout_comment_thread_edittext",
             "layout_comment_thread_recyclerview",
             "comment_composer_parent",
         )
@@ -231,14 +232,19 @@ data class UiNodeSnapshot(
     val isSelected: Boolean = false,
     val isScrollable: Boolean = false,
     val isVisibleToUser: Boolean = true,
+    val isSponsoredMarker: Boolean = false,
+    val isFeedPromoMarker: Boolean = false,
     val children: List<UiNodeSnapshot> = emptyList(),
 ) {
     val width: Int get() = (boundsRight - boundsLeft).coerceAtLeast(0)
     val height: Int get() = (boundsBottom - boundsTop).coerceAtLeast(0)
 
     fun walkVisible(): Sequence<UiNodeSnapshot> = sequence {
-        if (!isVisibleToUser) return@sequence
-        yield(this@UiNodeSnapshot)
+        val isCollapsedAxis = (width <= 0 && height > 0) || (height <= 0 && width > 0)
+        if (isCollapsedAxis) return@sequence
+        if (isVisibleToUser) {
+            yield(this@UiNodeSnapshot)
+        }
         for (child in children) {
             yieldAll(child.walkVisible())
         }

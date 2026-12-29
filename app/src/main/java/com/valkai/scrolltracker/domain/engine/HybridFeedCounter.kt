@@ -23,22 +23,56 @@ class HybridFeedCounter(
     private val seenPostFingerprints = LinkedHashSet<Long>()
     private var hasSeededInitialPosts = false
     private var sawFingerprintNodesInSession = false
+    private var sawProfileNameInSession = false
     private var consecutiveScrollsWithoutFingerprints = 0
 
     private var accumulatedDownwardPx = 0
+    private var downwardPxSinceLastCount = 0
     private var lastFromIndex: Int? = null
     private var lastScrollY: Int? = null
     private var lastCountTimestampMs = 0L
+
+    var lastDebugReason: String = ""
+        private set
 
     fun resetSession() {
         seenPostFingerprints.clear()
         hasSeededInitialPosts = false
         sawFingerprintNodesInSession = false
+        sawProfileNameInSession = false
         consecutiveScrollsWithoutFingerprints = 0
         accumulatedDownwardPx = 0
+        downwardPxSinceLastCount = 0
         lastFromIndex = null
         lastScrollY = null
         lastCountTimestampMs = 0L
+        lastDebugReason = ""
+    }
+
+    private data class HeaderExtractionResult(
+        val sawAnyHeaderNode: Boolean,
+        val sawSkippedAdOrPromo: Boolean,
+        val fingerprints: List<Long>,
+        val debugHint: String = "",
+    )
+
+    /**
+     * Seeds initial post fingerprints without emitting any counts.
+     * Used on TYPE_WINDOW_CONTENT_CHANGED so idle or upward mutations never overcount Main Feed.
+     */
+    fun seedIfNeeded(
+        root: UiNodeSnapshot,
+        config: ViewIdConfig,
+    ) {
+        if (hasSeededInitialPosts) return
+        val res = extractPostFingerprints(root, config)
+        if (res.sawAnyHeaderNode || res.sawSkippedAdOrPromo) {
+            sawFingerprintNodesInSession = true
+            consecutiveScrollsWithoutFingerprints = 0
+        }
+        if (res.fingerprints.isEmpty()) return
+        res.fingerprints.forEach { rememberPost(it) }
+        hasSeededInitialPosts = true
     }
 
     fun onFeedSnapshot(
@@ -46,7 +80,7 @@ class HybridFeedCounter(
         config: ViewIdConfig,
         nowMs: Long,
     ): List<CountedScroll> {
-        val fingerprints = extractPostFingerprints(root, config)
+        val fingerprints = extractPostFingerprints(root, config).fingerprints
         if (fingerprints.isEmpty()) return emptyList()
 
         sawFingerprintNodesInSession = true
@@ -82,6 +116,7 @@ class HybridFeedCounter(
 
         // Ignore horizontal carousel swipes.
         if (scrollDeltaX != 0 && abs(scrollDeltaX) > abs(effectiveDeltaY)) {
+            lastDebugReason = "horiz"
             return emptyList()
         }
 
@@ -90,42 +125,71 @@ class HybridFeedCounter(
         val indexMovedDown = fromIndex >= 0 && previousIndex != null && fromIndex > previousIndex
         val indexMovedUp = fromIndex >= 0 && previousIndex != null && fromIndex < previousIndex
         if (effectiveDeltaY < 0 || (effectiveDeltaY == 0 && indexMovedUp)) {
+            downwardPxSinceLastCount = 0
+            lastDebugReason = "upward"
             if (fromIndex >= 0) {
                 lastFromIndex = fromIndex
             }
             return emptyList()
         }
 
+        if (effectiveDeltaY > 0) {
+            downwardPxSinceLastCount += effectiveDeltaY
+        }
+
         // Try primary post-fingerprint counting first when we have a node tree snapshot.
-        val hasMovingDown = effectiveDeltaY > 0 || indexMovedDown || (effectiveDeltaY == 0 && previousIndex == null && toIndex > fromIndex)
         if (root != null) {
-            val fingerprints = extractPostFingerprints(root, config)
-            if (fingerprints.isNotEmpty()) {
+            val res = extractPostFingerprints(root, config)
+            if (res.fingerprints.isNotEmpty()) {
                 consecutiveScrollsWithoutFingerprints = 0
                 if (fromIndex >= 0) {
                     lastFromIndex = fromIndex
                 }
                 if (!hasSeededInitialPosts) {
                     sawFingerprintNodesInSession = true
-                    fingerprints.forEach { rememberPost(it) }
+                    res.fingerprints.forEach { rememberPost(it) }
                     hasSeededInitialPosts = true
+                    lastDebugReason = "seeded"
                     return emptyList()
                 }
-                if (!hasMovingDown && !sawFingerprintNodesInSession) {
+                val meaningfulDownward = indexMovedDown ||
+                    downwardPxSinceLastCount >= 120 ||
+                    (effectiveDeltaY == 0 && previousIndex == null && toIndex > fromIndex)
+                if (!meaningfulDownward) {
+                    lastDebugReason = "skip=minScroll(${downwardPxSinceLastCount}px)"
                     return emptyList()
                 }
                 sawFingerprintNodesInSession = true
-                return emitUnseenFingerprints(fingerprints, nowMs)
+                val emitted = emitUnseenFingerprints(res.fingerprints, nowMs)
+                if (emitted.isNotEmpty()) {
+                    downwardPxSinceLastCount = 0
+                    lastDebugReason = "emit=${emitted.size}"
+                } else {
+                    lastDebugReason = "seen"
+                }
+                return emitted
+            } else if (res.sawAnyHeaderNode || res.sawSkippedAdOrPromo) {
+                // Header node(s) or ad/promo markers are present but intentionally skipped:
+                // NEVER fall through to SCROLL_DISTANCE and accidentally count an ad or promo card!
+                sawFingerprintNodesInSession = true
+                consecutiveScrollsWithoutFingerprints = 0
+                accumulatedDownwardPx = 0
+                lastDebugReason = "skip=ad_or_peek(${res.debugHint})"
+                if (fromIndex >= 0) {
+                    lastFromIndex = fromIndex
+                }
+                return emptyList()
             }
         }
 
         if (effectiveDeltaY > 0 || indexMovedDown) {
             consecutiveScrollsWithoutFingerprints++
         }
+        lastDebugReason = "noHeaders($consecutiveScrollsWithoutFingerprints)"
 
-        // Allow fallback immediately when fingerprints were never seen, OR after 3 consecutive
-        // downward scrolls without fingerprints (e.g., very tall posts or renamed IDs).
-        if (sawFingerprintNodesInSession && consecutiveScrollsWithoutFingerprints < 3) {
+        // Allow fallback immediately when fingerprints were never seen, OR after 12 consecutive
+        // downward scrolls without fingerprints (so tall single posts never trigger early fallback).
+        if (sawFingerprintNodesInSession && consecutiveScrollsWithoutFingerprints < 12) {
             if (fromIndex >= 0) lastFromIndex = fromIndex
             return emptyList()
         }
@@ -205,44 +269,235 @@ class HybridFeedCounter(
     private fun extractPostFingerprints(
         root: UiNodeSnapshot,
         config: ViewIdConfig,
-    ): List<Long> {
-        val primaryIds = setOf(
-            "row_feed_profile_header",
-            "row_feed_photo_profile_name",
-            "feed_header_avatar_tap_target",
-        ).intersect(config.feedPostHeaderIds) + (config.feedPostHeaderIds - ViewIdConfig.DEFAULT_FEED_POST_HEADER_IDS)
+    ): HeaderExtractionResult {
+        val customIds = config.feedPostHeaderIds - ViewIdConfig.DEFAULT_FEED_POST_HEADER_IDS
 
+        // Strict priority passes prevent nested elements inside a single post header
+        // (e.g., row_feed_profile_header containing feed_header_avatar_tap_target and
+        // row_feed_photo_profile_name) from being counted as separate posts.
+        val priorityPasses = listOf(
+            setOf("row_feed_profile_header") + customIds,
+            setOf("row_feed_photo_profile_name"),
+            setOf("feed_header_avatar_tap_target"),
+        )
+        var anySkippedAdOrPromo = false
+        for (targetIds in priorityPasses) {
+            val res = collectHeaderFingerprints(root, targetIds)
+            if (res.sawSkippedAdOrPromo) anySkippedAdOrPromo = true
+            if (res.sawAnyHeaderNode) return res
+        }
+
+        val hasScreenAdOrPromo = anySkippedAdOrPromo || root.walkVisible().any {
+            it.isSponsoredMarker || it.isFeedPromoMarker || isAdOrPromoViewId(it.viewIdEntry)
+        }
+        // Never fall back to UFI action buttons (like/comment/share/save): when a tall post's
+        // header scrolls off the top edge, its buttons would falsely count as 4 separate posts.
+        return HeaderExtractionResult(
+            sawAnyHeaderNode = false,
+            sawSkippedAdOrPromo = hasScreenAdOrPromo,
+            fingerprints = emptyList(),
+            debugHint = if (hasScreenAdOrPromo) "screen_ad_promo" else "none",
+        )
+    }
+
+    private fun collectHeaderFingerprints(
+        root: UiNodeSnapshot,
+        targetIds: Set<String>,
+    ): HeaderExtractionResult {
+        val headers = mutableListOf<UiNodeSnapshot>()
+        val allHeaderTops = mutableListOf<Int>()
+        var sawAnyHeaderNode = false
+
+        fun visit(node: UiNodeSnapshot) {
+            val isCollapsedAxis = (node.width <= 0 && node.height > 0) || (node.height <= 0 && node.width > 0)
+            if (isCollapsedAxis) return
+
+            val id = node.viewIdEntry
+            if (node.isVisibleToUser && id != null && id in targetIds) {
+                sawAnyHeaderNode = true
+                if (node.height > 0) {
+                    allHeaderTops += node.boundsTop
+                }
+                val hasMeaningfulPresence = if (root.height > 0 && node.height > 0) {
+                    val cy = (node.boundsTop + node.boundsBottom) / 2
+                    val maxHeaderCenterY = root.boundsTop + (root.height * 0.84f).toInt()
+                    node.height >= 40 && cy in (root.boundsTop + 20)..maxHeaderCenterY
+                } else {
+                    true
+                }
+                if (hasMeaningfulPresence) {
+                    headers += node
+                }
+                // Do not recurse into matched header children so nested avatar/username IDs
+                // never duplicate this same post.
+                return
+            }
+
+            for (child in node.children) {
+                visit(child)
+            }
+        }
+
+        visit(root)
+        if (headers.isEmpty()) {
+            return HeaderExtractionResult(
+                sawAnyHeaderNode = sawAnyHeaderNode,
+                sawSkippedAdOrPromo = false,
+                fingerprints = emptyList(),
+                debugHint = if (sawAnyHeaderNode) "peek" else "",
+            )
+        }
+
+        val sortedHeaders = if (root.height > 0) {
+            headers.sortedBy { it.boundsTop }
+        } else {
+            headers
+        }
+        allHeaderTops.sort()
+
+        val contentBottom = if (root.height > 0) {
+            root.boundsTop + (root.height * 0.90f).toInt()
+        } else {
+            Int.MAX_VALUE
+        }
+        val adNodes = if (root.height > 0) {
+            root.walkVisible()
+                .filter { node ->
+                    val cy = (node.boundsTop + node.boundsBottom) / 2
+                    node.height > 0 && cy < contentBottom && (
+                        node.isSponsoredMarker || isAdViewId(node.viewIdEntry)
+                        )
+                }
+                .toList()
+        } else {
+            emptyList()
+        }
+        val promoNodes = if (root.height > 0) {
+            root.walkVisible()
+                .filter { node ->
+                    val cy = (node.boundsTop + node.boundsBottom) / 2
+                    node.height > 0 && cy < contentBottom && (
+                        node.isFeedPromoMarker || isPromoViewId(node.viewIdEntry)
+                        )
+                }
+                .toList()
+        } else {
+            emptyList()
+        }
+
+        var sawSkippedAdOrPromo = false
+        var lastSkipHint = ""
         val candidates = mutableListOf<Long>()
         val seenInPass = HashSet<Long>()
+        for (header in sortedHeaders) {
+            val id = header.viewIdEntry ?: continue
 
-        for (node in root.walkVisible()) {
-            val id = node.viewIdEntry ?: continue
-            val isPrimaryHeader = id in primaryIds ||
-                id == "row_feed_profile_header" ||
-                id == "row_feed_photo_profile_name" ||
-                id == "feed_header_avatar_tap_target"
-            if (!isPrimaryHeader) continue
+            val nextHeaderTop = if (root.height > 0 && header.height > 0) {
+                allHeaderTops.firstOrNull { it > header.boundsTop + 20 } ?: contentBottom
+            } else {
+                contentBottom
+            }
 
-            val fingerprint = computeSubtreeHash(id, node, maxDepth = 5)
-            if (fingerprint != 0L && seenInPass.add(fingerprint)) {
+            val bandAdMarker = if (root.height > 0 && header.height > 0 && adNodes.isNotEmpty()) {
+                val bandTop = (header.boundsTop - 40).coerceAtLeast(root.boundsTop)
+                val bandBottom = minOf(nextHeaderTop, header.boundsBottom + 1400, contentBottom)
+                adNodes.firstOrNull { marker ->
+                    marker.boundsBottom >= bandTop && marker.boundsTop <= bandBottom
+                }
+            } else {
+                null
+            }
+            if (bandAdMarker != null) {
+                sawSkippedAdOrPromo = true
+                lastSkipHint = "band_ad(${bandAdMarker.viewIdEntry ?: "text"})"
+                continue
+            }
+
+            val bandPromoMarker = if (root.height > 0 && header.height > 0 && promoNodes.isNotEmpty()) {
+                val bandTop = (header.boundsTop - 80).coerceAtLeast(root.boundsTop)
+                val bandBottom = minOf(nextHeaderTop, header.boundsBottom + 120, contentBottom)
+                promoNodes.firstOrNull { marker ->
+                    marker.boundsBottom >= bandTop && marker.boundsTop <= bandBottom
+                }
+            } else {
+                null
+            }
+            if (bandPromoMarker != null) {
+                sawSkippedAdOrPromo = true
+                lastSkipHint = "band_promo(${bandPromoMarker.viewIdEntry ?: "text"})"
+                continue
+            }
+
+            if (hasSponsoredOrPromoMarker(header, maxDepth = 10)) {
+                sawSkippedAdOrPromo = true
+                lastSkipHint = "hdr_ad_promo"
+                continue
+            }
+
+            val fingerprint = if (id == "row_feed_profile_header") {
+                computeStableHeaderHash(id, header)
+            } else {
+                computeSubtreeHash(id, header, maxDepth = 5)
+            }
+            if (fingerprint == 0L) {
+                lastSkipHint = "noProfileName"
+            } else if (seenInPass.add(fingerprint)) {
                 candidates += fingerprint
             }
         }
 
-        // Fallback to any configured feed post header ID if specific header rows aren't present.
-        if (candidates.isEmpty()) {
-            for (node in root.walkVisible()) {
-                val id = node.viewIdEntry ?: continue
-                if (id in config.feedPostHeaderIds && node.contentDescHash != null) {
-                    val fingerprint = mixHash(fnv1a64(id), node.contentDescHash)
-                    if (seenInPass.add(fingerprint)) {
-                        candidates += fingerprint
-                    }
-                }
+        return HeaderExtractionResult(
+            sawAnyHeaderNode = sawAnyHeaderNode,
+            sawSkippedAdOrPromo = sawSkippedAdOrPromo,
+            fingerprints = candidates,
+            debugHint = lastSkipHint,
+        )
+    }
+
+    private fun computeStableHeaderHash(id: String, node: UiNodeSnapshot): Long {
+        fun findDescendantById(current: UiNodeSnapshot, targetId: String, depth: Int): UiNodeSnapshot? {
+            if (depth > 0 && current.viewIdEntry == targetId) return current
+            if (depth >= 6) return null
+            for (child in current.children) {
+                val found = findDescendantById(child, targetId, depth + 1)
+                if (found != null) return found
             }
+            return null
         }
 
-        return candidates
+        val nameNode = findDescendantById(node, "row_feed_photo_profile_name", depth = 0)
+        if (nameNode != null) {
+            val h = computeSubtreeHash("row_feed_photo_profile_name", nameNode, maxDepth = 3)
+            if (h != 0L) {
+                sawProfileNameInSession = true
+                return h
+            }
+        }
+        // Once we know this Instagram build exposes row_feed_photo_profile_name on normal posts,
+        // skip half-loaded or non-post headers missing it so keys never flip and double-count.
+        if (sawProfileNameInSession) {
+            return 0L
+        }
+        val avatarNode = findDescendantById(node, "feed_header_avatar_tap_target", depth = 0)
+        if (avatarNode != null) {
+            val h = computeSubtreeHash("feed_header_avatar_tap_target", avatarNode, maxDepth = 3)
+            if (h != 0L) return h
+        }
+        return computeSubtreeHash(id, node, maxDepth = 5)
+    }
+
+    private fun hasSponsoredOrPromoMarker(node: UiNodeSnapshot, maxDepth: Int = 10): Boolean {
+        fun check(current: UiNodeSnapshot, depth: Int): Boolean {
+            if (current.isSponsoredMarker || current.isFeedPromoMarker || isAdOrPromoViewId(current.viewIdEntry)) {
+                return true
+            }
+            if (depth >= maxDepth) return false
+            for (child in current.children) {
+                if (check(child, depth + 1)) return true
+            }
+            return false
+        }
+        return check(node, depth = 0)
     }
 
     private fun computeSubtreeHash(viewId: String, node: UiNodeSnapshot, maxDepth: Int): Long {
@@ -271,6 +526,33 @@ class HybridFeedCounter(
     companion object {
         private const val FNV_OFFSET = -0x340d631b7bdddcdbL
         private const val FNV_PRIME = 0x100000001b3L
+
+        private val AD_VIEW_ID_SUBSTRINGS = listOf(
+            "sponsored",
+            "ad_label",
+            "ad_badge",
+            "ad_cta",
+            "feed_ad",
+            "ad_banner",
+        )
+
+        private val PROMO_VIEW_ID_SUBSTRINGS = listOf(
+            "netego",
+            "pymk",
+            "suggested_user",
+        )
+
+        fun isAdViewId(id: String?): Boolean {
+            id ?: return false
+            return AD_VIEW_ID_SUBSTRINGS.any { id.contains(it, ignoreCase = true) }
+        }
+
+        fun isPromoViewId(id: String?): Boolean {
+            id ?: return false
+            return PROMO_VIEW_ID_SUBSTRINGS.any { id.contains(it, ignoreCase = true) }
+        }
+
+        fun isAdOrPromoViewId(id: String?): Boolean = isAdViewId(id) || isPromoViewId(id)
 
         fun fnv1a64(input: String): Long {
             var hash = FNV_OFFSET

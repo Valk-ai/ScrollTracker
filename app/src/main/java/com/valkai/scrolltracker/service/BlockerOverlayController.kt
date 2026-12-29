@@ -8,6 +8,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -16,6 +17,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.valkai.scrolltracker.BuildConfig
 import com.valkai.scrolltracker.domain.model.LockDecision
 import com.valkai.scrolltracker.domain.model.LockReason
 import com.valkai.scrolltracker.domain.model.TrackedSurface
@@ -244,6 +246,7 @@ class BlockerOverlayController(
             windowManager.addView(backdrop, windowParams)
             isAttached = true
             attachedSurface = surface
+            if (BuildConfig.DEBUG) Log.d("ScrollTrackerDbg", "blocker attach surface=$surface")
             onOverlayStatusChanged("Blocker attached", null)
         } catch (t: Throwable) {
             rootView = null
@@ -253,6 +256,7 @@ class BlockerOverlayController(
             statsPillView = null
             isAttached = false
             attachedSurface = null
+            if (BuildConfig.DEBUG) Log.d("ScrollTrackerDbg", "blocker attach err ${t.javaClass.simpleName}: ${t.message}")
             onOverlayStatusChanged(
                 "Blocker error",
                 "${t.javaClass.simpleName}: ${t.message ?: "unknown"}",
@@ -344,7 +348,10 @@ class BlockerOverlayController(
 
     private fun detach() {
         val view = rootView
-        if (view != null && isAttached) {
+        val wasAttached = isAttached
+        val prevSurface = attachedSurface
+        if (view != null && wasAttached) {
+            if (BuildConfig.DEBUG) Log.d("ScrollTrackerDbg", "blocker detach surface=$prevSurface")
             try {
                 windowManager.removeViewImmediate(view)
             } catch (_: Throwable) {

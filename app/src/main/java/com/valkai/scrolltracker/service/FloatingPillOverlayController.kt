@@ -13,6 +13,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -20,6 +21,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.valkai.scrolltracker.BuildConfig
 import com.valkai.scrolltracker.domain.model.HealthBand
 import com.valkai.scrolltracker.domain.model.TrackedSurface
 import kotlin.math.abs
@@ -250,9 +252,11 @@ class FloatingPillOverlayController(
             labelView = text
             layoutParams = params
             isAttached = true
+            if (BuildConfig.DEBUG) Log.d("ScrollTrackerDbg", "pill attach ok")
             onOverlayStatusChanged("Attached", null)
         } catch (t: Throwable) {
             isAttached = false
+            if (BuildConfig.DEBUG) Log.d("ScrollTrackerDbg", "pill attach err ${t.javaClass.simpleName}: ${t.message}")
             onOverlayStatusChanged(
                 "Error",
                 "${t.javaClass.simpleName}: ${t.message ?: "unknown"}",
@@ -335,6 +339,7 @@ class FloatingPillOverlayController(
         isAttached = false
         lastPositionedWidth = -1
         if (wasAttached) {
+            if (BuildConfig.DEBUG) Log.d("ScrollTrackerDbg", "pill detach")
             onOverlayStatusChanged("Hidden", null)
         }
     }

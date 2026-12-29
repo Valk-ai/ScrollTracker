@@ -47,6 +47,28 @@ object NodeSnapshotMapper {
         "story",
     )
 
+    private val FEED_PROMO_EXACT_LABELS = setOf(
+        "people you may know",
+        "threads",
+        "on threads",
+        "from threads",
+        "suggested on threads",
+        "discover people",
+        "accounts you might like",
+        "suggested accounts",
+    )
+
+    private val FEED_PROMO_PREFIXES = listOf(
+        "people you may know",
+        "discover people",
+        "accounts you might like",
+        "suggested accounts",
+        "threads ·",
+        "threads •",
+        "on threads",
+        "from threads",
+    )
+
     private class MutableNode(
         val snapshotBase: UiNodeSnapshot,
         val depth: Int,
@@ -65,6 +87,7 @@ object NodeSnapshotMapper {
         val capturedIds = HashSet<String>()
         var visited = 0
         var maxDepthSeen = 0
+        var truncated = false
 
         fun buildBase(node: AccessibilityNodeInfo): Pair<UiNodeSnapshot, Rect> {
             val rect = Rect()
@@ -77,6 +100,8 @@ object NodeSnapshotMapper {
             val text = node.text?.toString()
             val transientHash = computeTransientHash(contentDesc, text)
             val navHint = extractAllowlistedNavLabel(contentDesc) ?: extractAllowlistedNavLabel(text)
+            val isSponsored = isSponsoredLabel(contentDesc) || isSponsoredLabel(text)
+            val isFeedPromo = isFeedPromoLabel(contentDesc) || isFeedPromoLabel(text)
 
             val snap = UiNodeSnapshot(
                 viewIdEntry = idEntry,
@@ -90,11 +115,19 @@ object NodeSnapshotMapper {
                 isSelected = node.isSelected,
                 isScrollable = node.isScrollable,
                 isVisibleToUser = node.isVisibleToUser,
+                isSponsoredMarker = isSponsored,
+                isFeedPromoMarker = isFeedPromo,
             )
             return snap to rect
         }
 
-        val (rootBase, _) = buildBase(root)
+        val (rootBase, _) = try {
+            buildBase(root)
+        } catch (_: IllegalStateException) {
+            return null
+        } catch (_: ClassCastException) {
+            return null
+        }
         val rootMutable = MutableNode(rootBase, depth = 0)
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, MutableNode>>()
         queue.add(root to rootMutable)
@@ -103,14 +136,33 @@ object NodeSnapshotMapper {
         while (queue.isNotEmpty() && visited < MAX_NODES) {
             val (androidNode, mutableParent) = queue.removeFirst()
             val nextDepth = mutableParent.depth + 1
-            if (nextDepth > MAX_DEPTH) continue
+            val childCount = try {
+                androidNode.childCount
+            } catch (_: IllegalStateException) {
+                continue
+            } catch (_: ClassCastException) {
+                continue
+            }
+            if (nextDepth > MAX_DEPTH) {
+                if (childCount > 0) truncated = true
+                continue
+            }
 
-            val childCount = androidNode.childCount
             for (i in 0 until childCount) {
-                if (visited >= MAX_NODES) break
-                val child = androidNode.getChild(i) ?: continue
-                val rect = Rect()
-                child.getBoundsInScreen(rect)
+                if (visited >= MAX_NODES) {
+                    truncated = true
+                    break
+                }
+                val (child, rect, childChildCount) = try {
+                    val c = androidNode.getChild(i) ?: continue
+                    val r = Rect()
+                    c.getBoundsInScreen(r)
+                    Triple(c, r, c.childCount)
+                } catch (_: IllegalStateException) {
+                    continue
+                } catch (_: ClassCastException) {
+                    continue
+                }
 
                 // Prune collapsed zero-width/zero-height inactive tabs & off-screen ViewPager pages.
                 if (hasScreen) {
@@ -118,13 +170,19 @@ object NodeSnapshotMapper {
                     val h = rect.height()
                     val isCollapsedAxis = (w <= 0 && h > 0) || (h <= 0 && w > 0)
                     if (isCollapsedAxis) continue
-                    if (w <= 0 && h <= 0 && child.childCount == 0) continue
+                    if (w <= 0 && h <= 0 && childChildCount == 0) continue
                     if (w > 0 && h > 0 && isCompletelyOffScreen(rect, screenWidthPx, screenHeightPx)) {
                         continue
                     }
                 }
 
-                val (childBase, _) = buildBase(child)
+                val (childBase, _) = try {
+                    buildBase(child)
+                } catch (_: IllegalStateException) {
+                    continue
+                } catch (_: ClassCastException) {
+                    continue
+                }
                 visited++
                 if (nextDepth > maxDepthSeen) maxDepthSeen = nextDepth
 
@@ -132,6 +190,9 @@ object NodeSnapshotMapper {
                 mutableParent.children += childMutable
                 queue.add(child to childMutable)
             }
+        }
+        if (queue.isNotEmpty()) {
+            truncated = true
         }
 
         fun freeze(node: MutableNode): UiNodeSnapshot {
@@ -177,7 +238,7 @@ object NodeSnapshotMapper {
         }
 
         val frozenRoot = freeze(rootMutable)
-        val probeExtras = if (!packageName.isNullOrBlank() && config != null) {
+        val probeExtras = if (truncated && !packageName.isNullOrBlank() && config != null) {
             findDirectMatchedIds(
                 root = root,
                 packageName = packageName,
@@ -253,6 +314,8 @@ object NodeSnapshotMapper {
                     isSelected = node.isSelected || node.parent?.isSelected == true,
                     isScrollable = node.isScrollable,
                     isVisibleToUser = node.isVisibleToUser,
+                    isSponsoredMarker = isSponsoredLabel(desc) || isSponsoredLabel(text),
+                    isFeedPromoMarker = isFeedPromoLabel(desc) || isFeedPromoLabel(text),
                 )
             }
         }
@@ -355,5 +418,48 @@ object NodeSnapshotMapper {
         } else {
             null
         }
+    }
+
+    internal fun isSponsoredLabel(raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return false
+        val trimmed = raw.trim()
+        val lower = trimmed.lowercase()
+        if (lower == "ad" || lower == "sponsored" || lower == "paid partnership") return true
+        if (lower.startsWith("sponsored reel by ") ||
+            lower.startsWith("sponsored post by ") ||
+            lower.startsWith("sponsored video by ") ||
+            lower.startsWith("sponsored ") ||
+            lower.startsWith("sponsored·") ||
+            lower.startsWith("sponsored ·") ||
+            lower.startsWith("paid partnership") ||
+            lower.startsWith("ad ·") ||
+            lower.startsWith("ad •")
+        ) {
+            return true
+        }
+        // Token-split on structural metadata separators (matches e.g. "Brand · Sponsored", "Sponsored\nLearn more").
+        val tokens = lower.split('\n', '·', '•', '|')
+        if (tokens.any { tok ->
+                val t = tok.trim()
+                t == "sponsored" || t == "ad" || t == "paid partnership"
+            }
+        ) {
+            return true
+        }
+        // Comma-split check strictly for unambiguous phrases (never standalone "ad" to avoid caption false positives).
+        val commaTokens = lower.split('\n', '·', '•', '|', ',')
+        return commaTokens.any { tok ->
+            val t = tok.trim()
+            t == "sponsored" || t == "paid partnership"
+        }
+    }
+
+    internal fun isFeedPromoLabel(raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return false
+        val lower = raw.trim().lowercase()
+        if (lower in FEED_PROMO_EXACT_LABELS) return true
+        if (FEED_PROMO_PREFIXES.any { lower.startsWith(it) }) return true
+        val tokens = lower.split('\n', '·', '•', '|')
+        return tokens.any { it.trim() in FEED_PROMO_EXACT_LABELS }
     }
 }

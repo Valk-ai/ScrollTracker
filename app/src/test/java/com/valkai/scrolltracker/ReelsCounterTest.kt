@@ -156,4 +156,152 @@ class ReelsCounterTest {
         assertTrue(counter.onReelsState(nestedReel(88L), config, pagerIndex = -1, nowMs = 500L).isEmpty())
         assertEquals(1, counter.pollPendingCommit(nowMs = 850L).size)
     }
+
+    @Test
+    fun skipsSponsoredReelsAdsWithoutCountingTowardCap() {
+        val counter = ReelsCounter(dwellDebounceMs = 300L)
+
+        fun adReelSnapshot(authorHash: Long): UiNodeSnapshot = UiNodeSnapshot(
+            children = listOf(
+                UiNodeSnapshot(viewIdEntry = "clips_author_username", contentDescHash = authorHash),
+                UiNodeSnapshot(viewIdEntry = "clips_sponsored_label", isSponsoredMarker = true),
+            ),
+        )
+
+        // Reel 1 starts at t=0.
+        assertTrue(counter.onReelsState(reelSnapshot(10L), config, pagerIndex = 0, nowMs = 0L, isVerticalPagerScroll = true).isEmpty())
+
+        // Swiping to an ad at t=400 commits Reel 1 (total = 1) and ignores the ad.
+        val onAd = counter.onReelsState(adReelSnapshot(99L), config, pagerIndex = 1, nowMs = 400L, isVerticalPagerScroll = true)
+        assertEquals(1, onAd.size)
+        assertTrue(counter.pollPendingCommit(nowMs = 1000L).isEmpty())
+
+        // Swiping to Reel 2 counts Reel 2 once (total = 2).
+        assertTrue(counter.onReelsState(reelSnapshot(20L), config, pagerIndex = 2, nowMs = 1200L, isVerticalPagerScroll = true).isEmpty())
+        assertEquals(1, counter.pollPendingCommit(nowMs = 1600L).size)
+    }
+
+    @Test
+    fun doesNotDoubleCountWhenMigratingFromAuthorHashToPagerIndex() {
+        val counter = ReelsCounter(dwellDebounceMs = 300L)
+
+        // Initial Reels entry before scrolling commits Reel 0 via authorHash.
+        assertTrue(counter.onReelsState(reelSnapshot(55L), config, pagerIndex = -1, nowMs = 0L).isEmpty())
+        assertEquals(1, counter.pollPendingCommit(nowMs = 400L).size)
+
+        // First vertical pager scroll reports pagerIndex=0 -> must migrate key without double-counting.
+        assertTrue(
+            counter.onReelsState(
+                root = reelSnapshot(55L),
+                config = config,
+                pagerIndex = 0,
+                nowMs = 500L,
+                isVerticalPagerScroll = true,
+            ).isEmpty(),
+        )
+        assertTrue(counter.pollPendingCommit(nowMs = 900L).isEmpty())
+
+        // Advancing to pagerIndex=1 counts +1.
+        assertTrue(
+            counter.onReelsState(
+                root = reelSnapshot(66L),
+                config = config,
+                pagerIndex = 1,
+                nowMs = 1000L,
+                isVerticalPagerScroll = true,
+            ).isEmpty(),
+        )
+        assertEquals(1, counter.pollPendingCommit(nowMs = 1400L).size)
+    }
+
+    @Test
+    fun recognizesSponsoredReelPrefixAndStandaloneAdBadge() {
+        assertTrue(
+            com.valkai.scrolltracker.service.NodeSnapshotMapper.isSponsoredLabel(
+                "Sponsored Reel by netflix. Watch now on Netflix and stream the new season",
+            ),
+        )
+        assertTrue(com.valkai.scrolltracker.service.NodeSnapshotMapper.isSponsoredLabel("Ad"))
+        assertTrue(com.valkai.scrolltracker.service.NodeSnapshotMapper.isSponsoredLabel("BrandName · Sponsored"))
+        assertTrue(com.valkai.scrolltracker.service.NodeSnapshotMapper.isSponsoredLabel("Paid partnership"))
+        assertTrue(com.valkai.scrolltracker.service.NodeSnapshotMapper.isSponsoredLabel("Paid partnership with Acme"))
+        assertTrue(com.valkai.scrolltracker.service.NodeSnapshotMapper.isSponsoredLabel("Acme, Sponsored"))
+        assertTrue(com.valkai.scrolltracker.service.NodeSnapshotMapper.isSponsoredLabel("Ad · Learn more"))
+        assertTrue(!com.valkai.scrolltracker.service.NodeSnapshotMapper.isSponsoredLabel("This is not an ad, cool video"))
+        assertTrue(!com.valkai.scrolltracker.service.NodeSnapshotMapper.isSponsoredLabel("Reel by creator_name. Some normal caption"))
+    }
+
+    @Test
+    fun suppressesRevisitedReelMultipleStepsBackWithinTtl() {
+        val counter = ReelsCounter(dwellDebounceMs = 300L, dedupTtlMs = 5_000L)
+
+        // Commit Reel 1
+        counter.onReelsState(reelSnapshot(10L), config, pagerIndex = 0, nowMs = 0L, isVerticalPagerScroll = true)
+        assertEquals(1, counter.pollPendingCommit(nowMs = 400L).size)
+
+        // Commit Reel 2
+        counter.onReelsState(reelSnapshot(20L), config, pagerIndex = 1, nowMs = 1000L, isVerticalPagerScroll = true)
+        assertEquals(1, counter.pollPendingCommit(nowMs = 1400L).size)
+
+        // Commit Reel 3
+        counter.onReelsState(reelSnapshot(30L), config, pagerIndex = 2, nowMs = 2000L, isVerticalPagerScroll = true)
+        assertEquals(1, counter.pollPendingCommit(nowMs = 2400L).size)
+
+        // Swipe back 2 steps to Reel 1 within 5s TTL -> suppressed!
+        counter.onReelsState(reelSnapshot(10L), config, pagerIndex = 0, nowMs = 3000L, isVerticalPagerScroll = true)
+        assertTrue(counter.pollPendingCommit(nowMs = 3400L).isEmpty())
+
+        // Leave Reels (e.g. open comments) and return to Reel 1 within TTL -> still suppressed!
+        counter.onLeftReels(nowMs = 3500L)
+        counter.onReelsState(reelSnapshot(10L), config, pagerIndex = 0, nowMs = 3700L, isVerticalPagerScroll = true)
+        assertTrue(counter.pollPendingCommit(nowMs = 4100L).isEmpty())
+
+        // Move to fresh Reel 4 and Reel 5 so Reel 1 is no longer the immediately previous reel.
+        counter.onReelsState(reelSnapshot(40L), config, pagerIndex = 3, nowMs = 4500L, isVerticalPagerScroll = true)
+        assertEquals(1, counter.pollPendingCommit(nowMs = 4900L).size)
+        counter.onReelsState(reelSnapshot(50L), config, pagerIndex = 4, nowMs = 5500L, isVerticalPagerScroll = true)
+        assertEquals(1, counter.pollPendingCommit(nowMs = 5900L).size)
+
+        // Return to Reel 1 AFTER 5s TTL expired (last refreshed at 3400 -> expired at 10_400) -> counted again!
+        counter.onReelsState(reelSnapshot(10L), config, pagerIndex = 0, nowMs = 10_000L, isVerticalPagerScroll = true)
+        assertEquals(1, counter.pollPendingCommit(nowMs = 10_400L).size)
+    }
+
+    @Test
+    fun migratesNonZeroInitialPagerIndexOnSmallDragWithoutDoubleCounting() {
+        val counter = ReelsCounter(dwellDebounceMs = 300L)
+
+        // Initial Reels entry commits via authorHash before any pager scroll fires.
+        assertTrue(counter.onReelsState(reelSnapshot(100L), config, pagerIndex = -1, nowMs = 0L).isEmpty())
+        assertEquals(1, counter.pollPendingCommit(nowMs = 400L).size)
+
+        // First vertical pager scroll reports non-zero index=15 with a small drag (dy=170 < 45% of 2400).
+        // Must migrate key in-place without double-counting.
+        assertTrue(
+            counter.onReelsState(
+                root = reelSnapshot(200L),
+                config = config,
+                pagerIndex = 15,
+                nowMs = 600L,
+                isVerticalPagerScroll = true,
+                scrollDeltaY = 170,
+                viewportHeightPx = 2400,
+            ).isEmpty(),
+        )
+        assertTrue(counter.pollPendingCommit(nowMs = 1000L).isEmpty())
+
+        // Advancing to pagerIndex=16 counts +1.
+        assertTrue(
+            counter.onReelsState(
+                root = reelSnapshot(300L),
+                config = config,
+                pagerIndex = 16,
+                nowMs = 1200L,
+                isVerticalPagerScroll = true,
+                scrollDeltaY = 1200,
+                viewportHeightPx = 2400,
+            ).isEmpty(),
+        )
+        assertEquals(1, counter.pollPendingCommit(nowMs = 1600L).size)
+    }
 }
