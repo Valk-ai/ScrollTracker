@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">ScrollTracker</string>
+    <string name="accessibility_service_label">ScrollTracker Feed Monitor</string>
+    <string name="accessibility_service_description">Counts Instagram Main Feed and Reels scrolls on your device and enforces your daily limits and focus schedules. Ignores DMs, profiles, stories, and explore. No data leaves your phone.</string>
+</resources>

@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.ScrollTracker" parent="android:Theme.Material.NoActionBar" />
+</resources>

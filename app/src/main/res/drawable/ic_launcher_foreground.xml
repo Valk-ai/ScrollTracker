@@ -1,0 +1,23 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle outer ring track -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M54,28 A26,26 0 1,1 53.99,28"
+        android:strokeWidth="6"
+        android:strokeColor="#52FFFFFF" />
+    <!-- Active wellbeing progress arc -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M54,28 A26,26 0 1,1 30.8,65.7"
+        android:strokeWidth="6"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Center scroll pause bars -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M46,45h5v18h-5zM57,45h5v18h-5z" />
+</vector>
